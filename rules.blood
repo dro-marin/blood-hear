@@ -1,0 +1,268 @@
+namespace hear
+
+/// What is meant to be in the film's sound.
+pub struct Plan {
+    /// Times where the music stops on purpose, and when it returns.
+    stops: Vec<Stop>
+    /// Seconds between soft ticks, from the start; 0 when there are none.
+    tick: f64
+}
+
+@derive(Copy)
+pub struct Stop {
+    from: f64
+    to: f64
+}
+
+pub struct Fault {
+    at: f64
+    kind: str
+    what: str
+}
+
+fn fault(at: f64, kind: str, what: str) -> Fault { Fault { at: at, kind: kind.clone(), what: what.clone() } }
+
+pub fn show1(x: f64) -> str { audio.fmt_fixed(x.to_f32(), 1) }
+
+pub fn show2(x: f64) -> str { audio.fmt_fixed(x.to_f32(), 2) }
+
+fn at(i: u64) -> f64 { i.to_f64() * HOP }
+
+pub fn check(t: Track, p: Plan) -> Vec<Fault> {
+    let out: Vec<Fault> = []
+    pops(t, mut out)
+    crackle(t, mut out)
+    dropouts(t, p, mut out)
+    lost_side(t, mut out)
+    side_gap(t, t.left, t.right, "left", mut out)
+    side_gap(t, t.right, t.left, "right", mut out)
+    tone(t, mut out)
+    let known = Plan { stops: [], tick: p.tick }
+    for s in p.stops {
+        if s.to > at(t.len()) + 0.05 { out.push(fault(s.from, "not checked", "the planned stop runs past the end of the sound")) }
+        else if mean(t.all, s.from - 1.0, s.from - 0.1) < -45.0 { out.push(fault(s.from, "not checked", "there is no music before the planned stop")) }
+        else {
+            stop(t, s, mut out)
+            known.stops.push(s)
+        }
+    }
+    if p.tick > 0.0 { ticks(t, known, mut out) }
+    out
+}
+
+/// A pop is a step far bigger than anything the sound does just before or after it.
+fn pops(t: Track, mut out: Vec<Fault>) {
+    let last: f64 = -1.0
+    for i in 0..t.len() {
+        let near: f64 = 0.0
+        let from = if i > 6 { i - 6 } else { 0 }
+        for k in from..std.num.min(i + 7, t.len()) { if (k + 1 < i || k > i + 1) && !stands(t, k) { near = std.f64.max(near, t.jump[k]) } }
+        // A drum also starts with a step, but goes on moving in the next frame; a pop is over at once.
+        let around = std.f64.max(t.usual[i], std.f64.max(if i > 0 { t.usual[i - 1] } else { 0.0 }, if i + 1 < t.len() { t.usual[i + 1] } else { 0.0 }))
+        if t.jump[i] > 0.1 && t.jump[i] > near * 1.5 && t.jump[i] > around * 15.0 {
+            if at(i) - last > 0.1 { out.push(fault(at(i), "click or pop", "the wave jumps ${show2(t.jump[i])} of full scale at once")) }
+            last = at(i)
+        }
+    }
+}
+
+fn stands(t: Track, i: u64) -> bool { t.jump[i] > 0.1 && t.jump[i] > t.usual[i] * 30.0 }
+
+/// Steps that stand out from the sound around them, whatever the steps nearby do.
+pub fn steps(t: Track, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..std.num.min(to, t.len()) { if stands(t, i) { n += 1 } }
+    n
+}
+
+/// Pops in quick succession hide each other from `pops`, so count them instead.
+fn crackle(t: Track, mut out: Vec<Fault>) {
+    loop (i: u64 = 0) {
+        if i >= t.len() { break }
+        if steps(t, i, i + 50) < 5 { continue(i + 10) }
+        let first = i
+        while !stands(t, first) { first += 1 }
+        let end = i + 50
+        while end < t.len() && steps(t, end, end + 50) >= 5 { end += 50 }
+        out.push(fault(at(first), "click or pop", "crackle: many sudden steps for about ${show1(at(std.num.min(end, t.len()) - first))} s"))
+        continue(end)
+    }
+}
+
+/// Silence that starts and ends suddenly, away from a planned stop.
+fn dropouts(t: Track, p: Plan, mut out: Vec<Fault>) {
+    loop (i: u64 = 6) {
+        if i + 6 >= t.len() { break }
+        if t.all[i] >= -62.0 { continue(i + 1) }
+        let end = i
+        while end < t.len() && t.all[end] < -62.0 { end += 1 }
+        let planned = false
+        for s in p.stops { if at(i) > s.from - 0.1 && at(end) < s.to + 0.6 { planned = true } }
+        let sudden = end - i >= 2 && !planned && mean(t.all, at(i - 6), at(i - 1)) > -38.0
+        if sudden && end + 6 < t.len() && mean(t.all, at(end + 1), at(end + 6)) > -38.0 {
+            out.push(fault(at(i), "dropout", "silence for ${show2(at(end - i))} s between two loud moments"))
+        }
+        if sudden && end == t.len() && end - i >= 30 { out.push(fault(at(i), "dropout", "the sound is cut off and never returns")) }
+        continue(end + 1)
+    }
+}
+
+fn lost_side(t: Track, mut out: Vec<Fault>) {
+    let run: f64 = 0.0
+    let from: f64 = 0.0
+    let seconds = t.len().to_f64() * HOP
+    loop (s: f64 = 0.0) {
+        if s >= seconds { break }
+        let l = mean(t.left, s, s + 0.5)
+        let r = mean(t.right, s, s + 0.5)
+        let lone = std.f64.max(l, r) > -42.0 && (l - r).abs() > 12.0
+        if lone {
+            if run == 0.0 { from = s }
+            run += 0.5
+        }
+        if (!lone || s + 0.5 >= seconds) && run >= 1.0 { out.push(fault(from, "one-sided", "one side is nearly gone for ${show1(run)} s")) }
+        if !lone { run = 0.0 }
+        continue(s + 0.5)
+    }
+}
+
+/// One side goes silent while the other plays on. Repeats are one line: they are usually panning.
+fn side_gap(t: Track, one: Vec<f64>, other: Vec<f64>, who: str, mut out: Vec<Fault>) {
+    let first: f64 = 0.0
+    let longest: f64 = 0.0
+    let times: u64 = 0
+    loop (i: u64 = 6) {
+        if i >= t.len() { break }
+        if one[i] >= -62.0 || other[i] < -42.0 { continue(i + 1) }
+        let end = i
+        while end < t.len() && one[end] < -62.0 && other[end] >= -42.0 { end += 1 }
+        let back = end == t.len() || (end + 6 < t.len() && mean(one, at(end + 1), at(end + 6)) > -38.0)
+        if end - i >= 3 && back && mean(one, at(i - 6), at(i - 1)) > -38.0 {
+            // A long one is already named by `lost_side`.
+            let known = false
+            for f in out { if f.kind == "one-sided" && f.at >= at(i) - 0.1 && f.at < at(end) { known = true } }
+            if !known {
+                if times == 0 { first = at(i) }
+                times += 1
+                longest = std.f64.max(longest, at(end - i))
+            }
+        }
+        continue(end + 1)
+    }
+    if times == 1 { out.push(fault(first, "one-sided", "the $who side is silent for ${show2(longest)} s")) }
+    if times > 1 { out.push(fault(first, "one-sided", "the $who side goes silent $times times, for up to ${show2(longest)} s: panning or a fault")) }
+}
+
+/// Balance of the loud half of the film, so silence and quiet scenes do not count.
+pub struct Balance { bass: f64, mid: f64, upper: f64, high: f64 }
+
+pub fn balance(t: Track) -> Balance {
+    let floor = quantile(t.all, 0.5)
+    let sums: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..t.len() {
+        if t.all[i] >= floor {
+            sums[0] = sums[0] + power(t.bass[i])
+            sums[1] = sums[1] + power(t.mid[i])
+            sums[2] = sums[2] + power(t.upper[i])
+            sums[3] = sums[3] + power(t.high[i])
+        }
+    }
+    let all = sums[0] + sums[1] + sums[2] + sums[3]
+    Balance { bass: db(sums[0] / all), mid: db(sums[1] / all), upper: db(sums[2] / all), high: db(sums[3] / all) }
+}
+
+/// Clean films and masters reach 0.32 and a steady beep 0.41; hard clipping starts at 0.52.
+const FLAT: f64 = 0.45
+/// Tenths of a second in a row.
+const CLIPPED: u64 = 2
+const DULL: f64 = -45.0
+const BOOM: f64 = 10.5
+
+fn tone(t: Track, mut out: Vec<Fault>) {
+    if quantile(t.all, 0.9) < -60.0 {
+        out.push(fault(0.0, "silent", "there is almost no sound"))
+        return
+    }
+    let b = balance(t)
+    // A fifth of a second in a row is clipping even when the rest of the film is clean.
+    let run: u64 = 0
+    for i in 0..t.flat.len() {
+        run = if t.flat[i] > FLAT { run + 1 } else { 0 }
+        if run == CLIPPED {
+            out.push(fault(at((i + 1 - CLIPPED) * 10), "distorted", "the wave is squashed: ${show1(t.flat[i] * 100.0)}% of it sits at the top"))
+            break
+        }
+    }
+    if run < CLIPPED && quantile(t.flat, 0.98) > FLAT { out.push(fault(0.0, "distorted", "the wave is squashed at its loud moments")) }
+    if b.high < DULL { out.push(fault(0.0, "muffled", "sound above 5 kHz is ${show1(0.0 - b.high)} dB down")) }
+    if b.bass - b.mid > BOOM { out.push(fault(0.0, "boomy", "bass is ${show1(b.bass - b.mid)} dB over the middle")) }
+}
+
+/// Music is judged by its level without ticks: the middle level of the stretch.
+pub fn bed(t: Track, from: f64, to: f64) -> f64 {
+    let part: Vec<f64> = []
+    for i in (std.f64.max(0.0, from) / HOP).to_u64()..std.num.min((to / HOP).to_u64(), t.len()) { part.push(t.all[i]) }
+    quantile(part, 0.5)
+}
+
+fn stop(t: Track, s: Stop, mut out: Vec<Fault>) {
+    let before = mean(t.all, s.from - 1.0, s.from - 0.1)
+    let inside = bed(t, s.from + 0.05, s.to - 0.05)
+    if inside > before - 25.0 {
+        out.push(fault(s.from, "timing", "the music does not stop: only ${show1(before - inside)} dB quieter"))
+        return
+    }
+    // The return is the first 150 ms that stays near the level before the stop.
+    let i = (s.from / HOP).to_u64() + 10
+    while i + 15 < t.len() && bed(t, at(i), at(i) + 0.15) < before - 25.0 { i += 1 }
+    let returned = i + 15 < t.len()
+    let off = at(i) + 0.07 - s.to
+    if returned && off.abs() > 0.1 { out.push(fault(s.to, "timing", "the music returns ${show2(off.abs())} s ${if off > 0.0 { "late" } else { "early" }}")) }
+    // A stop that runs to the end has no return to judge.
+    let left = at(t.len()) - s.to
+    if !returned && left >= 0.4 { out.push(fault(s.to, "timing", "the music never returns")) }
+    if !returned && left >= 0.05 && left < 0.4 { out.push(fault(s.to, "not checked", "too little sound after the planned stop to hear the music return")) }
+}
+
+/// Ticks can only be told from the music where it stops, so each is judged there.
+fn ticks(t: Track, p: Plan, mut out: Vec<Fault>) {
+    let judged: u64 = 0
+    for s in p.stops {
+        let before = mean(t.all, s.from - 1.0, s.from - 0.1)
+        if bed(t, s.from + 0.05, s.to - 0.05) > before - 25.0 { continue }
+        stray(t, s, p.tick, mut out)
+        let k = std.f64.ceil((s.from + 0.05) / p.tick)
+        while k * p.tick < s.to - 0.15 {
+            let due = k * p.tick
+            judged += 1
+            k += 1.0
+            let best = loudest(t, due - 0.03, due + 0.05)
+            if t.all[best] < -58.0 {
+                let other = loudest(t, due - p.tick * 0.45, due + p.tick * 0.45)
+                if t.all[other] < -58.0 { out.push(fault(due, "missing", "no tick at ${show2(due)} s")) }
+                else { out.push(fault(due, "timing", "the tick is ${show2((at(other) - due).abs())} s off")) }
+                continue
+            }
+            if t.all[best] > before + 3.0 { out.push(fault(due, "too loud", "the tick is ${show1(t.all[best] - before)} dB over the music")) }
+            if t.high[best] > t.mid[best] + 6.0 && t.all[best] > before - 6.0 { out.push(fault(due, "harsh", "the tick is sharp and loud")) }
+        }
+    }
+    if judged == 0 { out.push(fault(0.0, "not checked", "music covers every tick, so ticks could not be judged")) }
+}
+
+/// In the quiet, every sound that starts should start on a tick.
+fn stray(t: Track, s: Stop, tick: f64, mut out: Vec<Fault>) {
+    let last = std.num.min((std.f64.max(0.0, s.to - 0.08) / HOP).to_u64(), t.len())
+    for i in (s.from / HOP).to_u64() + 5..last {
+        if t.all[i] < -50.0 || t.all[i - 1] >= -50.0 || t.all[i] < t.all[i - 3] + 15.0 { continue }
+        let off = at(i) - std.f64.round(at(i) / tick) * tick
+        if off.abs() > 0.05 { out.push(fault(at(i), "timing", "a tick is ${show2(off.abs())} s ${if off > 0.0 { "late" } else { "early" }}")) }
+    }
+}
+
+pub fn loudest(t: Track, from: f64, to: f64) -> u64 {
+    let a = std.num.min((std.f64.max(0.0, from) / HOP).to_u64(), t.len() - 1)
+    let best = a
+    for i in a..std.num.min((to / HOP).to_u64(), t.len()) { if t.all[i] > t.all[best] { best = i } }
+    best
+}

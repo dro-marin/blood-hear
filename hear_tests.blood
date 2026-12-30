@@ -1,0 +1,224 @@
+namespace hear
+
+const RATE: u64 = 44100
+
+/// Six seconds of a steady chord with some hiss: nothing wrong with it.
+fn song() -> audio.Buffer {
+    let b = audio.Buffer.silent(44100, RATE * 6)
+    let seed: u64 = 7
+    for i in 0..RATE * 6 {
+        let t = i.to_f64() / RATE.to_f64()
+        let hiss = audio.rng_bipolar(mut seed) * 0.02
+        let tone = 0.1 * std.f64.sin(std.f64.TAU * 110.0 * t) + 0.1 * std.f64.sin(std.f64.TAU * 440.0 * t)
+        b.samples[i * 2] = tone.to_f32() + hiss
+        b.samples[i * 2 + 1] = tone.to_f32() + hiss
+    }
+    b
+}
+
+fn hush(mut b: audio.Buffer, from: f64, to: f64) {
+    for i in (from * RATE.to_f64()).to_u64() * 2..(to * RATE.to_f64()).to_u64() * 2 { b.samples[i] = 0.0 }
+}
+
+fn tick(mut b: audio.Buffer, at: f64, gain: f64) {
+    let from = (at * RATE.to_f64()).to_u64()
+    for i in 0..RATE / 25 {
+        let t = i.to_f64() / RATE.to_f64()
+        let v = gain * std.f64.exp(0.0 - t / 0.014) * std.f64.sin(std.f64.TAU * 1700.0 * t)
+        for side in 0..2u64 { b.samples[(from + i) * 2 + side] = b.samples[(from + i) * 2 + side] + v.to_f32() }
+    }
+}
+
+fn kinds(b: audio.Buffer, p: Plan) -> str {
+    let out = ""
+    for f in check(read(b), p) { out.push("${f.kind};") }
+    out
+}
+
+fn no_plan() -> Plan { Plan { stops: [], tick: 0.0 } }
+
+test "a clean sound has no faults" { assert kinds(song(), no_plan()) == "" }
+
+test "a pop is found once" {
+    let b = song()
+    for i in 0..30u64 { b.samples[(RATE * 2 + i) * 2] = 0.8 }
+    assert kinds(b, no_plan()) == "click or pop;"
+}
+
+test "silence is a dropout unless it was planned" {
+    let b = song()
+    hush(mut b, 2.0, 3.0)
+    assert kinds(b, no_plan()).contains("dropout")
+    assert !kinds(b, Plan { stops: [Stop { from: 2.0, to: 3.0 }], tick: 0.0 }).contains("dropout")
+}
+
+test "a lost side" {
+    let b = song()
+    for i in 0..RATE * 6 { b.samples[i * 2 + 1] = 0.0 }
+    assert kinds(b, no_plan()).contains("one-sided")
+}
+
+test "music that plays through its stop, and music that returns late" {
+    let plan = Plan { stops: [Stop { from: 2.0, to: 3.0 }], tick: 0.0 }
+    assert kinds(song(), plan).contains("timing")
+    let b = song()
+    hush(mut b, 2.0, 3.4)
+    assert kinds(b, plan).contains("timing")
+}
+
+test "ticks: right, missing, late, and hidden by music" {
+    let plan = Plan { stops: [Stop { from: 2.0, to: 4.0 }], tick: 0.5 }
+    let good = song()
+    hush(mut good, 2.0, 4.0)
+    let bare = good.clone()
+    let late = good.clone()
+    for k in 5..8u64 {
+        tick(mut good, k.to_f64() * 0.5, 0.05)
+        tick(mut late, k.to_f64() * 0.5 + 0.12, 0.05)
+    }
+    assert kinds(good, plan) == ""
+    assert kinds(bare, plan).contains("missing")
+    assert kinds(late, plan).contains("timing")
+    assert kinds(song(), Plan { stops: [], tick: 0.5 }) == "not checked;"
+}
+
+test "an empty or silent file does not crash and is not called clean" {
+    assert kinds(audio.Buffer.silent(44100, 0), no_plan()) == "silent;"
+    assert kinds(audio.Buffer.silent(48000, 48000), no_plan()) == "silent;"
+}
+
+fn said(a: audio.Buffer, b: audio.Buffer) -> str {
+    let out = ""
+    for d in compare(a, b).found { out.push("${d.kind};") }
+    out
+}
+
+test "a sound matches itself" {
+    let c = compare(song(), song())
+    assert c.found.is_empty()
+    assert c.distance < 0.01
+}
+
+test "compare names a level change, a gap and a wrong note" {
+    let quiet = song()
+    for i in 0..quiet.samples.len() { quiet.samples[i] = quiet.samples[i] * 0.5 }
+    assert said(song(), quiet) == "level;"
+    let gap = song()
+    hush(mut gap, 2.0, 2.3)
+    assert said(song(), gap) == "dropout;"
+    let sharp = audio.Buffer.silent(44100, RATE * 6)
+    for i in 0..RATE * 5 {
+        let j = (i.to_f64() * 1.0234).to_u64()
+        for side in 0..2u64 { sharp.samples[i * 2 + side] = song_at(j) }
+    }
+    let plain = audio.Buffer.silent(44100, RATE * 6)
+    for i in 0..RATE * 5 { for side in 0..2u64 { plain.samples[i * 2 + side] = song_at(i) } }
+    assert said(plain, sharp).contains("pitch")
+}
+
+fn song_at(i: u64) -> f32 {
+    let t = i.to_f64() / RATE.to_f64()
+    (0.1 * std.f64.sin(std.f64.TAU * 110.0 * t) + 0.1 * std.f64.sin(std.f64.TAU * 440.0 * t)).to_f32()
+}
+
+test "compare refuses silence" { assert said(song(), audio.Buffer.silent(44100, RATE * 6)) == "not checked;" }
+
+test "hard clipping is distorted, a plain beep is not" {
+    let beep = audio.Buffer.silent(44100, RATE * 4)
+    let hard = beep.clone()
+    for i in 0..RATE * 4 {
+        let v = std.f64.sin(std.f64.TAU * 440.0 * i.to_f64() / RATE.to_f64())
+        for side in 0..2u64 {
+            beep.samples[i * 2 + side] = (v * 0.3).to_f32()
+            hard.samples[i * 2 + side] = std.f64.max(-0.7, std.f64.min(0.7, v * 3.0)).to_f32()
+        }
+    }
+    assert !kinds(beep, no_plan()).contains("distorted")
+    assert kinds(hard, no_plan()).contains("distorted")
+}
+
+test "crackle does not hide itself" {
+    let b = song()
+    for k in 0..30u64 { for i in 0..20u64 { b.samples[(RATE * 2 + k * 1323 + i) * 2] = 0.8 } }
+    assert kinds(b, no_plan()).contains("click or pop")
+}
+
+test "sound cut off before the end, and one side cut for a moment" {
+    let b = song()
+    hush(mut b, 4.0, 6.0)
+    assert kinds(b, no_plan()).contains("dropout")
+    let side = song()
+    for i in RATE * 2..RATE * 5 / 2 { side.samples[i * 2] = 0.0 }
+    assert kinds(side, no_plan()).contains("one-sided")
+}
+
+test "one clipped side and one short clipped stretch are both found" {
+    let b = song()
+    for i in RATE * 2..RATE * 3 { b.samples[i * 2] = std.f64.max(-0.7, std.f64.min(0.7, 3.0 * std.f64.sin(std.f64.TAU * 440.0 * i.to_f64() / RATE.to_f64()))).to_f32() }
+    assert kinds(b, no_plan()).contains("distorted")
+}
+
+test "a stop that cannot be judged says so" {
+    assert kinds(song(), Plan { stops: [Stop { from: 100.0, to: 105.0 }], tick: 0.0 }) == "not checked;"
+    let b = song()
+    hush(mut b, 0.0, 3.0)
+    assert kinds(b, Plan { stops: [Stop { from: 1.5, to: 3.0 }], tick: 0.0 }) == "not checked;"
+    // Shorter than the search inside a stop: it must not crash.
+    let _ = kinds(song(), Plan { stops: [Stop { from: 0.0, to: 0.05 }], tick: 0.5 })
+}
+
+test "sample rates that would be measured wrongly are refused" {
+    assert readable(audio.Buffer.silent(48000, 10))
+    assert !readable(audio.Buffer.silent(22050, 10))
+    assert !readable(audio.Buffer.silent(8000, 10))
+}
+
+test "compare: extra sound, a side turned upside down, a lean, and a late start" {
+    let long = audio.Buffer.silent(44100, RATE * 8)
+    let one = song()
+    for i in 0..RATE * 8 * 2 { long.samples[i] = one.samples[i % one.samples.len()] }
+    assert said(song(), long).contains("too long")
+    let flip = song()
+    let lean = song()
+    for i in 0..RATE * 6 {
+        flip.samples[i * 2 + 1] = 0.0 - flip.samples[i * 2 + 1]
+        lean.samples[i * 2 + 1] = lean.samples[i * 2 + 1] * 0.3
+    }
+    assert said(song(), flip).contains("stereo")
+    assert said(song(), lean).contains("stereo")
+    assert !compare(song(), audio.Buffer.silent(44100, RATE * 6)).checked
+}
+
+test "a stop near the end is judged or says it was not" {
+    let early = song()
+    hush(mut early, 2.0, 4.0)
+    assert kinds(early, Plan { stops: [Stop { from: 2.0, to: 5.8 }], tick: 0.0 }).contains("timing")
+    let never = song()
+    hush(mut never, 2.0, 6.0)
+    assert kinds(never, Plan { stops: [Stop { from: 2.0, to: 5.7 }], tick: 0.0 }).contains("not checked")
+    assert kinds(never, Plan { stops: [Stop { from: 2.0, to: 5.0 }], tick: 0.0 }).contains("timing")
+    assert kinds(never, Plan { stops: [Stop { from: 2.0, to: 6.0 }], tick: 0.0 }) == ""
+}
+
+test "one side silent for any length, two close pops, a short clipped stretch" {
+    for z in [2.6f64, 3.3, 3.45, 6.0] {
+        let b = song()
+        for i in (2.25 * RATE.to_f64()).to_u64()..(z * RATE.to_f64()).to_u64() { b.samples[i * 2 + 1] = 0.0 }
+        assert kinds(b, no_plan()).contains("one-sided")
+    }
+    let two = song()
+    for k in 0..2u64 { for i in 0..20u64 { two.samples[(RATE * 2 + k * 2205 + i) * 2] = 0.8 } }
+    assert kinds(two, no_plan()).contains("click or pop")
+    let hard = song()
+    for i in RATE * 2..RATE * 2 + RATE * 2 / 5 { for side in 0..2u64 { hard.samples[i * 2 + side] = std.f64.max(-0.7, std.f64.min(0.7, 3.0 * std.f64.sin(std.f64.TAU * 440.0 * i.to_f64() / RATE.to_f64()))).to_f32() } }
+    assert kinds(hard, no_plan()).contains("distorted")
+}
+
+test "compare hears one side upside down in a short hit" {
+    let a = audio.Buffer.silent(44100, RATE * 9 / 10)
+    let one = song()
+    for i in 0..a.samples.len() { a.samples[i] = one.samples[i] }
+    let b = a.clone()
+    for i in 0..RATE * 9 / 10 { b.samples[i * 2 + 1] = 0.0 - b.samples[i * 2 + 1] }
+    assert said(a, b).contains("stereo")
+}

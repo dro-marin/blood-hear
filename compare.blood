@@ -1,0 +1,479 @@
+namespace hear
+
+/// Nine octaves from 40 Hz, in dB, every 10 ms: enough to say what differs, when and by how much.
+const BANDS: u64 = 9
+const LOW: f64 = 40.0
+const SIZE: u64 = 2048
+/// Anything this far under the loudest moment of the reference counts as silence.
+const DEPTH: f64 = 50.0
+const STEP: u64 = 10
+const SPAN: u64 = 20
+
+pub struct Grid {
+    n: u64
+    /// `n * BANDS` levels.
+    band: Vec<f64>
+    all: Vec<f64>
+}
+
+fn band_of(hz: f64) -> u64 {
+    if hz < LOW { return BANDS }
+    std.f64.log2(hz / LOW).to_u64()
+}
+
+pub fn grid(b: audio.Buffer) -> Grid {
+    let hop = (b.sample_rate / 100).to_u64()
+    let total = b.samples.len() / 2
+    let g = Grid { n: total / hop, band: [], all: [] }
+    let window = audio.hann_window(SIZE)
+    let re: Vec<f32> = Vec.filled(SIZE, 0.0f32)
+    let im: Vec<f32> = Vec.filled(SIZE, 0.0f32)
+    let which: Vec<u64> = []
+    for k in 0..SIZE { which.push(band_of(std.num.min(k, SIZE - k).to_f64() * b.sample_rate.to_f64() / SIZE.to_f64())) }
+    let scale = 1.0 / (SIZE.to_f64() * SIZE.to_f64() * 0.375 * 2.0)
+    for f in 0..g.n {
+        for k in 0..SIZE {
+            let i = f * hop + hop / 2 + k
+            let inside = i >= SIZE / 2 && i - SIZE / 2 < total
+            re[k] = if inside { b.samples[(i - SIZE / 2) * 2] * window[k] } else { 0.0 }
+            im[k] = if inside { b.samples[(i - SIZE / 2) * 2 + 1] * window[k] } else { 0.0 }
+        }
+        audio.fft_radix2_inplace(mut re, mut im, SIZE)
+        let sums: Vec<f64> = Vec.filled(BANDS, 0.0)
+        for k in 1..SIZE {
+            if which[k] < BANDS { sums[which[k]] = sums[which[k]] + re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64() }
+        }
+        let sum: f64 = 0.0
+        for s in sums {
+            g.band.push(db(s * scale))
+            sum += s * scale
+        }
+        g.all.push(db(sum))
+    }
+    g
+}
+
+/// How far one short stretch of `mine` is from the reference, band by band.
+struct Gap {
+    band: Vec<f64>
+    /// Mean size over the bands that can be heard in either.
+    size: f64
+}
+
+/// Compare `SPAN` frames from `r` in the reference with the frames from `m` in the new sound.
+fn gap(ref: Grid, mine: Grid, r: u64, m: i64, gain: f64, floor: f64) -> Gap {
+    let out = Gap { band: [], size: 0.0 }
+    let heard: f64 = 0.0
+    for b in 0..BANDS {
+        let x: f64 = 0.0
+        let y: f64 = 0.0
+        for k in 0..SPAN {
+            if r + k < ref.n { x += power(ref.band[(r + k) * BANDS + b]) }
+            let at = m + k.to_i64()
+            if at >= 0 && at.to_u64() < mine.n { y += power(mine.band[at.to_u64() * BANDS + b] - gain) }
+        }
+        let p = std.f64.max(db(x / SPAN.to_f64()), floor)
+        let q = std.f64.max(db(y / SPAN.to_f64()), floor)
+        out.band.push(q - p)
+        if p > floor || q > floor {
+            out.size += (q - p).abs()
+            heard += 1.0
+        }
+    }
+    if heard > 0.0 { out.size = out.size / heard }
+    out
+}
+
+pub struct Difference {
+    from: f64
+    to: f64
+    kind: str
+    what: str
+}
+
+pub struct Comparison {
+    /// False when one of the sounds could not be compared; the distance then means nothing.
+    checked: bool
+    /// Mean difference in dB over time and pitch once level and start are matched; 0 is the same sound.
+    distance: f64
+    /// How much louder the new sound is, in dB.
+    gain: f64
+    /// How much later the new sound starts, in seconds.
+    late: f64
+    found: Vec<Difference>
+}
+
+fn median(v: Vec<f64>) -> f64 { if v.is_empty() { 0.0 } else { quantile(v, 0.5) } }
+
+/// The delay, within half a second, that brings the two loudness curves closest.
+fn delay(ref: Grid, mine: Grid, floor: f64) -> i64 {
+    let best: i64 = 0
+    let least: f64 = 1000000.0
+    for step in 0..101u64 {
+        let d = if step % 2 == 0 { (step / 2).to_i64() } else { 0 - (step / 2 + 1).to_i64() }
+        let diffs: Vec<f64> = []
+        for i in 0..ref.n {
+            let j = i.to_i64() + d
+            if j >= 0 && j.to_u64() < mine.n { diffs.push(std.f64.max(mine.all[j.to_u64()], floor) - std.f64.max(ref.all[i], floor)) }
+        }
+        // Two sounds that barely overlap agree by accident.
+        if diffs.len() * 10 < std.num.min(ref.n, mine.n) * 8 { continue }
+        // A level change is not a delay, so measure the spread around the usual difference.
+        let mid = median(diffs)
+        let sum: f64 = 0.0
+        for x in diffs { sum += std.f64.min((x - mid).abs(), 12.0) }
+        let mean = sum / std.f64.max(1.0, diffs.len().to_f64())
+        if mean < least - 0.02 {
+            least = mean
+            best = d
+        }
+    }
+    best
+}
+
+pub fn compare(a: audio.Buffer, b: audio.Buffer) -> Comparison {
+    let ref = grid(a)
+    let mine = grid(b)
+    let out = Comparison { checked: false, distance: 0.0, gain: 0.0, late: 0.0, found: [] }
+    if ref.n < SPAN || mine.n < SPAN || quantile(ref.all, 0.99) < -70.0 || quantile(mine.all, 0.99) < -70.0 {
+        out.found.push(differ(0.0, 0.0, "not checked", "one of the two sounds is empty, silent or under 0.2 s"))
+        return out
+    }
+    out.checked = true
+    let top = quantile(ref.all, 0.99)
+    let floor = top - DEPTH
+    let shift = delay(ref, mine, floor)
+    out.late = shift.to_f64() * HOP
+    let loud: Vec<f64> = []
+    for i in 0..ref.n {
+        let j = i.to_i64() + shift
+        if ref.all[i] > top - 25.0 && j >= 0 && j.to_u64() < mine.n && mine.all[j.to_u64()] > floor { loud.push(mine.all[j.to_u64()] - ref.all[i]) }
+    }
+    out.gain = median(loud)
+    if out.gain.abs() >= 1.0 { out.found.push(differ(0.0, at(ref.n), "level", "${show1(out.gain.abs())} dB too ${if out.gain > 0.0 { "loud" } else { "quiet" }} overall")) }
+    if out.late.abs() >= 0.03 { out.found.push(differ(0.0, at(ref.n), "start", "everything is ${show2(out.late.abs())} s ${if out.late > 0.0 { "late" } else { "early" }}")) }
+
+    let gaps: Vec<Gap> = []
+    let sum: f64 = 0.0
+    let r: u64 = 0
+    while r + SPAN / 2 < ref.n {
+        let g = gap(ref, mine, r, r.to_i64() + shift, out.gain, floor)
+        sum += g.size
+        gaps.push(g)
+        r += STEP
+    }
+    out.distance = sum / std.f64.max(1.0, gaps.len().to_f64())
+    let usual = usual_tone(gaps, at(ref.n), mut out.found)
+    sections(ref, mine, gaps, usual, shift, out.gain, floor, mut out.found)
+    let end = ref.n.to_i64() + shift
+    let extra: u64 = 0
+    for j in 0..mine.n { if j.to_i64() >= end && mine.all[j] - out.gain > floor { extra = j + 1 - std.num.max(end, 0).to_u64() } }
+    if extra >= 20 { out.found.push(differ(at(ref.n), at(ref.n + extra), "too long", "the new sound plays on for ${show2(at(extra))} s after the reference ends")) }
+    sides(a, b, out.late, mut out.found)
+    clicks(read(a), read(b), out.late, mut out.found)
+    pitch(a, b, out.late, mut out.found)
+    out.found = tidy(out.found, at(ref.n))
+    out
+}
+
+/// How the two sides relate in one half second: left over right in dB, and how alike they are (-1 to 1).
+@derive(Copy)
+struct Sides { lean: f64, alike: f64, level: f64 }
+
+fn sides_at(s: audio.Buffer, when: f64) -> Sides {
+    let ll: f64 = 0.0
+    let rr: f64 = 0.0
+    let lr: f64 = 0.0
+    let first = (when * s.sample_rate.to_f64()).to_i64()
+    let n = (s.sample_rate / 2).to_u64()
+    for k in 0..n {
+        let i = first + k.to_i64()
+        if i >= 0 && i.to_u64() * 2 + 1 < s.samples.len() {
+            let x = s.samples[i.to_u64() * 2].to_f64()
+            let y = s.samples[i.to_u64() * 2 + 1].to_f64()
+            ll += x * x
+            rr += y * y
+            lr += x * y
+        }
+    }
+    let both = std.f64.sqrt(ll * rr)
+    Sides { lean: db(ll / n.to_f64()) - db(rr / n.to_f64()), alike: if both > 0.0 { lr / both } else { 0.0 }, level: db((ll + rr) / n.to_f64() / 2.0) }
+}
+
+/// Where the new sound leans to one side, or its sides relate differently.
+fn sides(a: audio.Buffer, b: audio.Buffer, late: f64, mut found: Vec<Difference>) {
+    let seconds = (a.samples.len() / 2).to_f64() / a.sample_rate.to_f64()
+    let from: f64 = 0.0
+    let run: u64 = 0
+    let kind = ""
+    // A single drum hit has only one or two windows to judge.
+    let need: u64 = if seconds < 1.5 { 1 } else { 2 }
+    let t: f64 = 0.0
+    while t < seconds {
+        let x = sides_at(a, t)
+        let y = sides_at(b, t + late)
+        let lean = std.f64.max(-60.0, std.f64.min(60.0, y.lean)) - std.f64.max(-60.0, std.f64.min(60.0, x.lean))
+        let now = if (t + 0.5 > seconds && seconds >= 1.0) || x.level < -50.0 || y.level < -50.0 { "" }
+            else if lean > 4.0 { "leans to the left" }
+            else if lean < -4.0 { "leans to the right" }
+            else if y.alike < x.alike - 0.5 { if y.alike < -0.3 { "has one side upside down" } else { "is wider" } }
+            else if y.alike > x.alike + 0.5 { "is narrower" }
+            else { "" }
+        if now != kind {
+            if run >= need { found.push(differ(from, t, "stereo", "the new sound $kind")) }
+            kind = now.clone()
+            from = t
+            run = 0
+        }
+        if !now.is_empty() { run += 1 }
+        t += 0.5
+    }
+    if run >= need { found.push(differ(from, seconds, "stereo", "the new sound $kind")) }
+}
+
+fn is_level(kind: str) -> bool { kind == "too much" || kind == "too little" }
+
+/// One line for one cause: join pieces of the same difference and drop what another line explains.
+fn tidy(v: Vec<Difference>, end: f64) -> Vec<Difference> {
+    let out: Vec<Difference> = []
+    for d in v {
+        let done = false
+        for i in 0..out.len() {
+            let near = d.from <= out[i].to + 1.0 && d.to >= out[i].from - 1.0
+            let same = d.kind == out[i].kind && (is_level(d.kind) || d.what == out[i].what)
+            if !done && same && near && d.kind != "click or pop" {
+                out[i].to = std.f64.max(out[i].to, d.to)
+                out[i].from = std.f64.min(out[i].from, d.from)
+                done = true
+            }
+        }
+        if !done { out.push(d.clone()) }
+    }
+    let kept: Vec<Difference> = []
+    for d in out {
+        let explained = false
+        for o in out {
+            let edge = (d.from - o.from).abs() < 0.12 || (d.from - o.to).abs() < 0.12
+            if d.kind == "click or pop" && edge && (o.kind == "dropout" || o.kind == "timing" || o.kind == "cut short") { explained = true }
+            if is_level(d.kind) && o.kind == "pitch" && d.from >= o.from - 0.5 && d.to <= o.to + 0.5 { explained = true }
+        }
+        if d.kind == "click or pop" && (d.from < 0.05 || d.from > end - 0.05) { explained = true }
+        if !explained { kept.push(d.clone()) }
+    }
+    kept
+}
+
+fn differ(from: f64, to: f64, kind: str, what: str) -> Difference { Difference { from: from, to: to, kind: kind.clone(), what: what.clone() } }
+
+fn hz_of(b: u64) -> str {
+    let hz = LOW * std.f64.pow(2.0, b.to_f64())
+    if hz < 1000.0 { "${hz.to_u64()} Hz" } else { "${show1(hz / 1000.0)} kHz" }
+}
+
+fn span_of(lo: u64, hi: u64) -> str { "${hz_of(lo)}-${hz_of(hi + 1)}" }
+
+/// A difference that lasts through the whole sound is one note about its tone, not one per moment.
+fn usual_tone(gaps: Vec<Gap>, end: f64, mut found: Vec<Difference>) -> Vec<f64> {
+    let usual: Vec<f64> = []
+    for b in 0..BANDS {
+        let v: Vec<f64> = []
+        for g in gaps { if g.band[b] != 0.0 { v.push(g.band[b]) } }
+        let enough = v.len() * 3 > gaps.len()
+        let mid = if enough { median(v) } else { 0.0 }
+        usual.push(if mid.abs() >= 1.5 { mid } else { 0.0 })
+    }
+    for b in 0..BANDS { if usual[b] != 0.0 { found.push(differ(0.0, end, "tone", "${span_of(b, b)} is ${show1(usual[b].abs())} dB too ${if usual[b] > 0.0 { "strong" } else { "weak" }} throughout")) } }
+    usual
+}
+
+/// Join neighbouring stretches that differ, then say what kind of difference each run is.
+fn sections(ref: Grid, mine: Grid, gaps: Vec<Gap>, usual: Vec<f64>, shift: i64, gain: f64, floor: f64, mut found: Vec<Difference>) {
+    let i: u64 = 0
+    while i < gaps.len() {
+        if !stands_out(gaps[i], usual) {
+            i += 1
+            continue
+        }
+        let end = i
+        while end + 1 < gaps.len() && (stands_out(gaps[end + 1], usual) || (end + 2 < gaps.len() && stands_out(gaps[end + 2], usual))) { end += 1 }
+        found.push(name(ref, mine, gaps, usual, i, end, shift, gain, floor))
+        i = end + 1
+    }
+}
+
+fn stands_out(g: Gap, usual: Vec<f64>) -> bool {
+    for b in 0..BANDS { if (g.band[b] - usual[b]).abs() > 4.0 + usual[b].abs() { return true } }
+    false
+}
+
+fn name(ref: Grid, mine: Grid, gaps: Vec<Gap>, usual: Vec<f64>, a: u64, z: u64, shift: i64, gain: f64, floor: f64) -> Difference {
+    let from = at(a * STEP)
+    let to = at(std.num.min(z * STEP + SPAN, ref.n))
+    // Silence in the new sound where the reference still plays.
+    let first = ref.n
+    let last: u64 = 0
+    for i in a * STEP..std.num.min(z * STEP + SPAN, ref.n) {
+        let j = i.to_i64() + shift
+        let quiet = j < 0 || j.to_u64() >= mine.n || mine.all[j.to_u64()] < floor - 10.0
+        if quiet && ref.all[i] > floor {
+            if first == ref.n { first = i }
+            last = i
+        }
+    }
+    if first < ref.n && last - first >= 2 {
+        // Nothing is heard again in the new sound: the end is missing, not a gap in the middle.
+        let back = false
+        for i in last + 1..ref.n {
+            let j = i.to_i64() + shift
+            if j >= 0 && j.to_u64() < mine.n && mine.all[j.to_u64()] > floor { back = true }
+        }
+        if !back { return differ(at(first), at(ref.n), "cut short", "the end is cut off at ${show2(at(first))} s") }
+        return differ(at(first), at(last + 1), "dropout", "silence for ${show2(at(last + 1 - first))} s where the reference plays")
+    }
+    // Would the same stretch fit if it were moved?
+    let now = drift(ref, mine, a, z, shift, gain, floor)
+    let best = now
+    let moved: i64 = 0
+    for step in 2..61i64 {
+        for way in 0..2u64 {
+            let d = if way == 0 { step } else { 0 - step }
+            let s = drift(ref, mine, a, z, shift + d, gain, floor)
+            if s < best {
+                best = s
+                moved = d
+            }
+        }
+    }
+    if moved != 0 && best < now * 0.4 { return differ(from, to, "timing", "this part is ${show2((moved.to_f64() * HOP).abs())} s ${if moved > 0 { "late" } else { "early" }}") }
+    // Otherwise it is louder or quieter in some range.
+    let most: f64 = 0.0
+    let peak: u64 = 0
+    for b in 0..BANDS {
+        for i in a..z + 1 {
+            let d = gaps[i].band[b] - usual[b]
+            if d.abs() > most.abs() {
+                most = d
+                peak = b
+            }
+        }
+    }
+    let lo = peak
+    let hi = peak
+    while lo > 0 && same_way(gaps, usual, a, z, lo - 1, most) { lo -= 1 }
+    while hi + 1 < BANDS && same_way(gaps, usual, a, z, hi + 1, most) { hi += 1 }
+    differ(from, to, if most > 0.0 { "too much" } else { "too little" }, "${span_of(lo, hi)} is up to ${show1(most.abs())} dB too ${if most > 0.0 { "strong" } else { "weak" }}")
+}
+
+fn same_way(gaps: Vec<Gap>, usual: Vec<f64>, a: u64, z: u64, b: u64, most: f64) -> bool {
+    for i in a..z + 1 {
+        let d = gaps[i].band[b] - usual[b]
+        if d.abs() > 4.0 + usual[b].abs() && (d > 0.0) == (most > 0.0) { return true }
+    }
+    false
+}
+
+fn drift(ref: Grid, mine: Grid, a: u64, z: u64, shift: i64, gain: f64, floor: f64) -> f64 {
+    let sum: f64 = 0.0
+    for i in a..z + 1 { sum += gap(ref, mine, i * STEP, (i * STEP).to_i64() + shift, gain, floor).size }
+    sum / (z + 1 - a).to_f64()
+}
+
+/// Pops in the new sound that the reference does not have.
+fn clicks(a: Track, b: Track, late: f64, mut found: Vec<Difference>) {
+    let was: Vec<Fault> = []
+    let now: Vec<Fault> = []
+    pops(a, mut was)
+    pops(b, mut now)
+    for n in now {
+        let known = false
+        for w in was { if (w.at + late - n.at).abs() < 0.05 { known = true } }
+        if !known { found.push(differ(n.at - late, n.at - late, "click or pop", n.what)) }
+    }
+}
+
+const FINE: u64 = 32768
+const CENTS: f64 = 10.0
+/// Six octaves from 40 Hz in steps of 10 cents.
+const RUNGS: u64 = 720
+
+/// Spectrum on a musical scale around one moment, so a wrong pitch is a plain slide.
+fn ladder(s: audio.Buffer, when: f64, window: Vec<f32>) -> Vec<f64> {
+    let re: Vec<f32> = Vec.filled(FINE * 2, 0.0f32)
+    let im: Vec<f32> = Vec.filled(FINE * 2, 0.0f32)
+    let first = (when * s.sample_rate.to_f64()).to_i64()
+    for k in 0..FINE {
+        let i = first + k.to_i64()
+        if i >= 0 && i.to_u64() * 2 + 1 < s.samples.len() { re[k] = (s.samples[i.to_u64() * 2] + s.samples[i.to_u64() * 2 + 1]) * window[k] }
+    }
+    audio.fft_radix2_inplace(mut re, mut im, FINE * 2)
+    let out: Vec<f64> = []
+    let bin = s.sample_rate.to_f64() / (FINE * 2).to_f64()
+    for r in 0..RUNGS {
+        let x = LOW * std.f64.pow(2.0, r.to_f64() * CENTS / 1200.0) / bin
+        let k = x.to_u64()
+        let part = x - k.to_f64()
+        let p = std.f64.sqrt(re[k].to_f64() * re[k].to_f64() + im[k].to_f64() * im[k].to_f64())
+        let q = std.f64.sqrt(re[k + 1].to_f64() * re[k + 1].to_f64() + im[k + 1].to_f64() * im[k + 1].to_f64())
+        out.push(p + (q - p) * part)
+    }
+    out
+}
+
+/// Likeness of two ladders over `lo..hi` when the second slides by `by` rungs: 1 is the same shape.
+fn alike(a: Vec<f64>, b: Vec<f64>, lo: u64, hi: u64, by: i64) -> f64 {
+    let ab: f64 = 0.0
+    let aa: f64 = 0.0
+    let bb: f64 = 0.0
+    for i in lo..hi {
+        let j = i.to_i64() + by
+        if j >= 0 && j.to_u64() < b.len() {
+            ab += a[i] * b[j.to_u64()]
+            aa += a[i] * a[i]
+            bb += b[j.to_u64()] * b[j.to_u64()]
+        }
+    }
+    if aa <= 0.0 || bb <= 0.0 { 0.0 } else { ab / std.f64.sqrt(aa * bb) }
+}
+
+/// Look for notes that are the same shape but slid up or down, in the bass and above it.
+fn pitch(a: audio.Buffer, b: audio.Buffer, late: f64, mut found: Vec<Difference>) {
+    let window = audio.hann_window(FINE)
+    let seconds = (a.samples.len() / 2).to_f64() / a.sample_rate.to_f64()
+    let parts: [(u64, u64, str); 2] = [(0, 270, "the bass is"), (270, 720, "notes above the bass are")]
+    for p in parts {
+        let (lo, hi, who) = p
+        let from: f64 = 0.0
+        let to: f64 = -1.0
+        let cents: Vec<f64> = []
+        let t: f64 = 0.0
+        while t < seconds {
+            let x = ladder(a, t, window)
+            let y = ladder(b, t + late, window)
+            let still = alike(x, y, lo, hi, 0)
+            let best = still
+            let slid: i64 = 0
+            for step in 1..13i64 {
+                for way in 0..2u64 {
+                    let d = if way == 0 { step } else { 0 - step }
+                    let s = alike(x, y, lo, hi, d)
+                    if s > best {
+                        best = s
+                        slid = d
+                    }
+                }
+            }
+            let off = best > 0.9 && best > still + 0.06 && (slid >= 2 || slid <= -2)
+            if off {
+                if cents.is_empty() { from = t }
+                cents.push(slid.to_f64() * CENTS)
+                to = t + 0.7
+            }
+            if !cents.is_empty() && (!off || t + 0.35 >= seconds) {
+                let c = median(cents)
+                if cents.len() >= 2 { found.push(differ(from, std.f64.min(to, seconds), "pitch", "$who about ${c.abs().to_u64()} cents ${if c > 0.0 { "sharp" } else { "flat" }}")) }
+                cents = []
+            }
+            t += 0.35
+        }
+    }
+}
