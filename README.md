@@ -80,6 +80,8 @@ with other work).
 - Made for whole songs and films. Single instruments can read `muffled`, a plain square wave `distorted`,
   and chopped drums or a deliberate break `dropout`. A sharp sampled hit can read as a pop: on 40 songs it
   had not seen, 6 had a pop or gap to look at. Listen to each line before you change anything.
+- `muffled` and `boomy` judge the whole sound. A few bad seconds inside a longer song need `compare` with the
+  original: songs go dull or heavy on purpose, so we tried to catch it alone and got 95 false alarms on 120 clean clips.
 - Light clipping is often missed. Heavy clipping is found when it lasts a fifth of a second or more.
 - Bare saw or square bass can read as crackle, and hard panning as a side going silent.
 - `compare` can call a short one-sided silence `timing`.
