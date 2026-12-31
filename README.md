@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" width="160" alt="Blood Hear logo: a steel robot ear dripping blood">
+
 # Blood Hear
 
 Finds what is broken in the sound of a song or film, and says when. Pops, dropouts, a dead side, distortion,
